@@ -17,7 +17,7 @@ For the program to work, the playlist URL pattern must follow the format of
 
 from __future__ import annotations
 
-__version__ = "2.7.0"
+__version__ = "2.9.0"
 
 import atexit
 import collections
@@ -40,34 +40,17 @@ from logging.handlers import RotatingFileHandler
 
 import requests
 from mutagen.easyid3 import EasyID3
-from mutagen.id3 import APIC, ID3
+from mutagen.id3 import APIC, ID3, USLT
 from PyQt6.QtCore import (
-    QEasingCurve,
-    QPropertyAnimation,
-    QSize,
     Qt,
     QThread,
     QTimer,
     pyqtSignal,
     pyqtSlot,
 )
-from PyQt6.QtGui import QCursor, QImage, QPixmap
-from PyQt6.QtWidgets import (
-    QApplication,
-    QCheckBox,
-    QComboBox,
-    QDialog,
-    QDialogButtonBox,
-    QFileDialog,
-    QGraphicsDropShadowEffect,
-    QHBoxLayout,
-    QMainWindow,
-    QMessageBox,
-    QPushButton,
-    QVBoxLayout,
-)
 from yt_dlp import YoutubeDL
 
+from lyrics import fetch_lyrics
 from spotifydown_api import (
     ContentUnavailableError,
     ExtractionError,
@@ -78,10 +61,38 @@ from spotifydown_api import (
     SpotifyDownAPIError,
     cap_filename,
     detect_spotify_url_type,
-    extract_playlist_id,
     sanitize_filename,
 )
-from Template import Ui_MainWindow
+
+# The window needs qt's gui libraries, and those need a display stack (libGL, libEGL,
+# xkbcommon) that a server or a container doesn't have. The engine and the cli use
+# none of it, so a failed import here only matters when a window is asked for.
+try:
+    from PyQt6.QtGui import QCursor, QImage, QKeySequence, QShortcut
+    from PyQt6.QtWidgets import (
+        QApplication,
+        QCheckBox,
+        QComboBox,
+        QDialog,
+        QDialogButtonBox,
+        QFileDialog,
+        QGraphicsDropShadowEffect,
+        QHBoxLayout,
+        QMainWindow,
+        QMessageBox,
+        QPushButton,
+        QVBoxLayout,
+    )
+
+    from sunnify_ui import PreviewPanel
+    from Template import Ui_MainWindow
+except ImportError as _gui_error:
+    GUI_IMPORT_ERROR: ImportError | None = _gui_error
+    # inert bases, so the window classes below still define
+    QDialog = QMainWindow = type("_NoGui", (), {})  # type: ignore[misc,assignment]
+    Ui_MainWindow = type("_NoGuiForm", (), {})  # type: ignore[misc,assignment]
+else:
+    GUI_IMPORT_ERROR = None
 
 # Module logger. Stays a no-op (no handlers) until _setup_logging() runs at
 # startup, so importing this module in tests stays silent and writes nothing.
@@ -175,6 +186,7 @@ def get_ffmpeg_path():
         common_paths += [
             os.path.join(choco, "bin"),
             os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Links"),
+            os.path.join(os.environ.get("PROGRAMFILES", r"C:\Program Files"), "WinGet", "Links"),
             os.path.join(scoop, "shims"),
             r"C:\ffmpeg\bin",  # the unzip convention, the one that never lands on PATH
         ]
@@ -213,7 +225,34 @@ def get_ffmpeg_path():
                     pass
         except Exception:
             pass
+        return _winget_ffmpeg_dir()
 
+    return None
+
+
+def _winget_ffmpeg_dir() -> str | None:
+    """The folder of an ffmpeg.exe winget installed but left unreachable.
+
+    winget unpacks a portable package under its Packages root and then links
+    its commands or puts the folder on PATH. An upgrade can drop that PATH
+    entry without adding the link (microsoft/winget-cli#6461), which leaves
+    an installed ffmpeg that nothing above can see.
+
+    ref: https://learn.microsoft.com/en-us/windows/package-manager/winget/settings#portablepackageuserroot-setting
+    """
+    roots = [
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Packages"),
+        os.path.join(os.environ.get("PROGRAMFILES", r"C:\Program Files"), "WinGet", "Packages"),
+    ]
+    for root in roots:
+        try:
+            packages = sorted(d for d in os.listdir(root) if "ffmpeg" in d.lower())
+        except OSError:
+            continue
+        for package in packages:
+            for folder, _dirs, files in os.walk(os.path.join(root, package)):
+                if any(name.lower() == "ffmpeg.exe" for name in files):
+                    return folder
     return None
 
 
@@ -407,6 +446,14 @@ SETTINGS = (
         help="fall back to the closest result when strict matching finds nothing",
     ),
     _Setting(
+        "lyrics",
+        False,
+        "bool",
+        scraper_kwarg="fetch_lyrics",
+        cli_flag="--lyrics",
+        help="embed song lyrics from lrclib.net (sends artist and title to that service)",
+    ),
+    _Setting(
         "cookies_file",
         None,
         "path",
@@ -420,6 +467,12 @@ SETTINGS = (
         "choice",
         SUPPORTED_UI_SCALES,
         help="window and text size in percent, on top of the system's display scaling",
+    ),
+    _Setting(
+        "add_meta_tags",
+        True,
+        "bool",
+        help="the desktop window's Add Meta Tags box (the cli always writes tags)",
     ),
 )
 
@@ -642,11 +695,20 @@ def save_config(config: dict) -> None:
     """Persist user config to disk. Best-effort, swallows IO errors."""
     import json
 
+    tmp = None
     try:
-        with open(_config_path(), "w", encoding="utf-8") as f:
+        path = _config_path()
+        # written beside the target and swapped in, so a crash or a full disk
+        # mid-write leaves the previous file rather than half of a new one
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix="config-", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(config, f, indent=2)
-    except OSError as exc:
+        os.replace(tmp, path)
+    except (OSError, TypeError, ValueError) as exc:
         log.warning("could not save config: %s", exc)
+        if tmp:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
 
 
 _UI_SCALE_ENV = "QT_SCALE_FACTOR"
@@ -762,7 +824,10 @@ def _check_for_update(current: str, timeout: int = 5):
             return None
         data = r.json()
         tag = data.get("tag_name") or ""
-        url = data.get("html_url") or _RELEASES_PAGE
+        url = data.get("html_url")
+        # the toast hands this to the browser: only ever a page of this repository
+        if not (isinstance(url, str) and url.startswith(f"https://github.com/{GITHUB_REPO}/")):
+            url = _RELEASES_PAGE
         if _is_newer_version(tag, current):
             return (tag.lstrip("vV"), url)
         log.debug("update check: on latest (%s, newest %s)", current, tag or "?")
@@ -821,6 +886,45 @@ def _retry_player_clients() -> tuple[str, ...]:
     return live
 
 
+# arabic-script letter forms that spell the same word but survive NFKD (hamza seats
+# don't: NFKD already splits those). ref: lucene's ArabicNormalizer and PersianNormalizer
+_ARABIC_SCRIPT_FOLDS = str.maketrans(
+    {
+        "\u0671": "\u0627",  # alef wasla -> alef
+        "\u0649": "\u064a",  # alef maksura -> yeh
+        "\u06cc": "\u064a",  # farsi yeh -> yeh
+        "\u06d2": "\u064a",  # yeh barree -> yeh
+        "\u0629": "\u0647",  # teh marbuta -> heh
+        "\u06c0": "\u0647",  # heh with yeh above -> heh
+        "\u06c1": "\u0647",  # heh goal -> heh
+        "\u06a9": "\u0643",  # keheh -> kaf
+        "\u0640": None,  # tatweel
+    }
+)
+
+
+# words that make an upload a different recording of the song it is titled after. one
+# only counts against a candidate when the spotify title and artists don't use it themselves
+_OTHER_CUT_WORDS = (
+    "instrumental|inst|karaoke|off vocal|acapella|a cappella|cover|remix|mashup|"
+    "live|ao vivo|en vivo|en directo|concert|acoustic|acustic[oa]|unplugged|piano|"
+    "sped up|speed up|slowed|nightcore|reverb|8d|\\d+d audio|bass ?boosted|reaction|tutorial|"
+    "(?:chinese|english|japanese|korean|spanish) ver(?:sion)?"
+)
+_OTHER_CUT_RE = re.compile(rf"(?<!\w)(?:{_OTHER_CUT_WORDS})(?!\w)")
+# spellings of one marker, so "Ao Vivo" on spotify and "(Live)" on youtube agree
+_OTHER_CUT_ALIASES = {
+    "inst": "instrumental",
+    "a cappella": "acapella",
+    "ao vivo": "live",
+    "en vivo": "live",
+    "en directo": "live",
+    "acustico": "acoustic",
+    "acustica": "acoustic",
+    "speed up": "sped up",
+}
+
+
 class MusicScraper(QThread):
     PlaylistCompleted = pyqtSignal(str)
     PlaylistID = pyqtSignal(str)
@@ -848,6 +952,7 @@ class MusicScraper(QThread):
         title_only: bool = False,
         sample_rate: str = "auto",
         loose_match: bool = False,
+        fetch_lyrics: bool = False,
         cookies_file: str | None = None,
     ):
         super().__init__()
@@ -868,6 +973,8 @@ class MusicScraper(QThread):
         # duration-closest youtube result (recovers cross-script matches);
         # off by default so the wrong-audio safeguard (#52) stays the default.
         self.loose_match = bool(loose_match)
+        # opt-in: artist + title are sent to lrclib.net to embed the lyrics
+        self.fetch_lyrics = bool(fetch_lyrics)
         self.cookies_file = os.path.expanduser(cookies_file) if cookies_file else None
         self._cookies_text = None
         self._js_runtime = None
@@ -923,6 +1030,24 @@ class MusicScraper(QThread):
                 os.remove(copy)
 
     _BLOCK_MARKERS = ("sign in to confirm", "not a bot", "confirm you're not a bot")
+    # yt-dlp's wording for a failure of this one upload (region block, removal, private,
+    # members-only, age gate), where another result for the same song may still play
+    _GONE_MARKERS = (
+        "unavailable",
+        "not available",
+        "isn't available",
+        "in your country",
+        "private video",
+        "removed",
+        "members-only",
+        "confirm your age",
+    )
+    _MAX_GONE_UPLOADS = 3
+
+    @classmethod
+    def _upload_is_gone(cls, reason: str) -> bool:
+        text = (reason or "").lower().replace("\u2019", "'")
+        return any(marker in text for marker in cls._GONE_MARKERS)
 
     def _note_if_network_blocked(self, reason: str) -> None:
         """Emit one plain-language notice the first time YouTube gates us.
@@ -1084,8 +1209,13 @@ class MusicScraper(QThread):
             return ""
         import unicodedata
 
-        # NFKD + drop combining marks: "Café" -> "Cafe"
+        s = s.translate(_ARABIC_SCRIPT_FOLDS)
+        # NFKD + drop combining marks: "Café" -> "Cafe", "أ" -> "ا"
         s = "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
+        # every script's decimal digits compare as ascii: "٢٠٢٦", "۲۰۲۶", "२०२६" -> "2026"
+        s = "".join(
+            str(unicodedata.decimal(c)) if c.isdecimal() and not c.isascii() else c for c in s
+        )
         s = s.lower()
         s = re.sub(r"\([^)]*\)", " ", s)  # "Hello (Remix)" -> "Hello "
         s = re.sub(r"\[[^\]]*\]", " ", s)  # "Hello [Edit]" -> "Hello "
@@ -1122,6 +1252,49 @@ class MusicScraper(QThread):
             return ""
         return s.split(" - ", 1)[0]
 
+    @staticmethod
+    def _other_cut_words(text: str | None) -> set[str]:
+        """The other-cut markers a title carries, brackets included ("(Inst.)" -> {"inst"})."""
+        import unicodedata
+
+        folded = "".join(
+            c for c in unicodedata.normalize("NFKD", text or "") if not unicodedata.combining(c)
+        ).lower()
+        found = _OTHER_CUT_RE.findall(re.sub(r"[\W_]+", " ", folded))
+        return {_OTHER_CUT_ALIASES.get(word, word) for word in found}
+
+    @classmethod
+    def _names_other_cut(
+        cls, yt_title: str | None, expected_title: str | None, expected_artists: str | None
+    ) -> bool:
+        """True when the upload says it is a cover, live take, instrumental, sped-up edit
+        or the like and the Spotify track does not. Such an upload shares the title, the
+        artist and often the exact length, so nothing after this gate can tell it apart."""
+        own = cls._other_cut_words(f"{expected_title or ''} {expected_artists or ''}")
+        return bool(cls._other_cut_words(yt_title) - own)
+
+    @classmethod
+    def _channel_is_artist(cls, entry: dict, artist_tokens: list[str]) -> bool:
+        """True when the upload's channel is one of the track's artists.
+
+        Art tracks ("Artist - Topic") and an artist's own channel title an
+        upload with the song name alone, so the title can't carry the artist.
+        Whole names only: the channel's words must contain the artist's words
+        in order, or equal them with the spaces dropped ("johnlennon",
+        "TheWeekndVEVO"). A substring would let "sia" match "asia music".
+        """
+        words = cls._normalize_title(entry.get("channel") or entry.get("uploader")).split()
+        squeezed = "".join(words).removesuffix("vevo")
+        for artist in artist_tokens:
+            name = artist.split()
+            if not name:
+                continue
+            if any(words[i : i + len(name)] == name for i in range(len(words) - len(name) + 1)):
+                return True
+            if "".join(name) == squeezed:
+                return True
+        return False
+
     @classmethod
     def _title_plausibly_matches(cls, yt_title: str | None, expected_title: str | None) -> bool:
         """True when the YouTube candidate's title could reasonably be the
@@ -1140,22 +1313,29 @@ class MusicScraper(QThread):
         return target in yt.split()
 
     def _select_youtube_match(
-        self, search_query, expected_duration_s, expected_title=None, expected_artists=None
+        self,
+        search_query,
+        expected_duration_s,
+        expected_title=None,
+        expected_artists=None,
+        exclude=(),
     ):
         """Return the best YouTube watch URL for a search, or None.
 
         Selection policy (closes #52):
           1. Filter to candidates whose title plausibly matches the Spotify
-             track title (substring / word match on a normalized form).
+             track title (substring / word match on a normalized form) and
+             does not name another cut of it (cover, live, instrumental...).
              Rules out the failure mode where YouTube's top hit is a
              DIFFERENT track by the SAME artist with a similar duration -
              e.g. searching "Mi Gente DJ Goja audio" returns "Dj Goja -
              Mi Chico" at the top, only ~2s off the real Mi Gente, and the
              prior pure-duration matcher would happily pick it and write
              Mi Gente metadata onto Mi Chico audio.
-          2. Require an artist plausibly appearing in the YouTube title too,
-             and return None if none does. Artists written only in non-latin
-             script skip this gate, since YouTube usually romanizes them.
+          2. Require an artist too, in the YouTube title or as the channel
+             that uploaded it, and return None if none does. Artists written
+             only in non-latin script skip this gate, since YouTube usually
+             romanizes them.
           3. Among the resulting pool, pick the duration-closest if duration
              is known, but reject the whole result if even the best
              candidate's duration is >30s off the Spotify track - that means
@@ -1198,6 +1378,11 @@ class MusicScraper(QThread):
             log.warning("yt search raised %s: %s", type(exc).__name__, str(exc)[:300])
             return None
         entries = [e for e in (info or {}).get("entries", []) if e and e.get("id")]
+        if exclude:
+            # uploads that already proved unplayable here; nothing left is not a search failure
+            entries = [e for e in entries if e["id"] not in exclude]
+            if not entries:
+                return None
         if not entries:
             # Empty results with no exception is the classic bot-block / rate-limit
             # / region signature. Distinct from "found results but filtered out".
@@ -1209,7 +1394,10 @@ class MusicScraper(QThread):
 
         if expected_title:
             title_ok = [
-                e for e in entries if self._title_plausibly_matches(e.get("title"), expected_title)
+                e
+                for e in entries
+                if self._title_plausibly_matches(e.get("title"), expected_title)
+                and not self._names_other_cut(e.get("title"), expected_title, expected_artists)
             ]
             if not title_ok:
                 log.info(
@@ -1222,9 +1410,10 @@ class MusicScraper(QThread):
                     return self._loose_pick(entries, expected_duration_s)
                 return None
 
-            # Require an artist in the YouTube title alongside the song name:
-            # rejects right-title-wrong-uploader remixes. Prefer not-found
-            # over wrong audio (#52). Title-only when no artists are known.
+            # Require an artist alongside the song name, in the YouTube title
+            # or as the channel that uploaded it: rejects right-title-wrong-
+            # uploader remixes. Prefer not-found over wrong audio (#52).
+            # Title-only when no artists are known.
             pool = title_ok
             if expected_artists:
                 # Split on collaboration separators BEFORE normalizing -
@@ -1245,6 +1434,7 @@ class MusicScraper(QThread):
                             artist in self._normalize_title(e.get("title") or "")
                             for artist in artist_tokens
                         )
+                        or self._channel_is_artist(e, artist_tokens)
                     ]
                     if not pool and not any(re.search(r"[a-z0-9]", t) for t in artist_tokens):
                         # Native-script artists usually appear romanized on
@@ -1341,7 +1531,9 @@ class MusicScraper(QThread):
         is_lossy = SUPPORTED_FORMATS[fmt]["lossy"]
 
         base, _ = os.path.splitext(destination)
-        output_template = base + ".%(ext)s"
+        # the name is literal text, not a template: "%(uploader)s" in a title must stay as is
+        # ref: https://github.com/yt-dlp/yt-dlp#output-template
+        output_template = base.replace("%", "%%") + ".%(ext)s"
         postprocessor = {
             "key": "FFmpegExtractAudio",
             "preferredcodec": fmt,
@@ -1385,66 +1577,61 @@ class MusicScraper(QThread):
             fallback_opts["extractor_args"] = {"youtube": {"player_client": list(retry_clients)}}
         attempts = [("default", ydl_opts), ("fallback", fallback_opts)]
 
+        # uploads that turned out to be blocked or removed for this user; the same
+        # search usually holds another acceptable one
+        gone: set[str] = set()
         for query in queries:
-            video_url = self._select_youtube_match(
-                query,
-                expected_duration_s,
-                expected_title=expected_title,
-                expected_artists=expected_artists,
-            )
-            if not video_url:
-                continue
-            for label, opts in attempts:
-                # per-attempt bridge captures yt-dlp's own error even when
-                # ignoreerrors swallows it (no exception, no file)
-                ytlog = _YtdlpLog()
-                try:
-                    with self._youtube({**opts, "logger": ytlog}) as ydl:
-                        ydl.extract_info(video_url, download=True)
-                except Exception as exc:
-                    log.warning(
-                        "download attempt (%s) failed for %s: %s",
-                        label,
-                        video_url,
-                        str(exc)[:300],
-                    )
-                    self._note_if_network_blocked(str(exc))
-                else:
-                    if not os.path.exists(expected_path):
-                        # the silent case: yt-dlp produced no file without
-                        # raising; the bridge holds the real reason
-                        reason = (ytlog.last_error or "no error reported by yt-dlp").strip()
+            while len(gone) < self._MAX_GONE_UPLOADS:
+                video_url = self._select_youtube_match(
+                    query,
+                    expected_duration_s,
+                    expected_title=expected_title,
+                    expected_artists=expected_artists,
+                    exclude=gone,
+                )
+                if not video_url:
+                    break
+                upload_gone = False
+                for label, opts in attempts:
+                    # per-attempt bridge captures yt-dlp's own error even when
+                    # ignoreerrors swallows it (no exception, no file)
+                    ytlog = _YtdlpLog()
+                    reason = ""
+                    try:
+                        with self._youtube({**opts, "logger": ytlog}) as ydl:
+                            ydl.extract_info(video_url, download=True)
+                    except Exception as exc:
+                        reason = str(exc)
                         log.warning(
-                            "download attempt (%s) produced no file for %s: %s",
+                            "download attempt (%s) failed for %s: %s",
                             label,
                             video_url,
                             reason[:300],
                         )
-                        self._note_if_network_blocked(reason)
-                if os.path.exists(expected_path):
-                    if label != "default":
-                        log.info("recovered via %s player clients", label)
-                    return expected_path
+                    else:
+                        if not os.path.exists(expected_path):
+                            # the silent case: yt-dlp produced no file without
+                            # raising; the bridge holds the real reason
+                            reason = (ytlog.last_error or "no error reported by yt-dlp").strip()
+                            log.warning(
+                                "download attempt (%s) produced no file for %s: %s",
+                                label,
+                                video_url,
+                                reason[:300],
+                            )
+                    if os.path.exists(expected_path):
+                        if label != "default":
+                            log.info("recovered via %s player clients", label)
+                        return expected_path
+                    self._note_if_network_blocked(reason)
+                    upload_gone = upload_gone or self._upload_is_gone(reason)
+                if not upload_gone:
+                    break
+                gone.add(video_url.rsplit("=", 1)[-1])
+                log.info("%s is not playable here, trying the next acceptable result", video_url)
 
         log.debug("no playable audio landed for query set %r", queries)
         raise RuntimeError("no playable audio source found on YouTube for this track")
-
-    def download_http_file(self, url, destination):
-        response = self.session.get(url, stream=True, timeout=60)
-        response.raise_for_status()
-        total = int(response.headers.get("content-length", 0))
-        downloaded = 0
-        os.makedirs(os.path.dirname(destination), exist_ok=True)
-        with open(destination, "wb") as handle:
-            for chunk in response.iter_content(chunk_size=8192):
-                if not chunk:
-                    continue
-                handle.write(chunk)
-                downloaded += len(chunk)
-                if total:
-                    progress = int(downloaded / total * 100)
-                    self.dlprogress_signal.emit(progress)
-        return destination
 
     def _download_one_track(self, track, playlist_folder_path, default_cover_url, track_num=0):
         """Download a single track. Runs inside a ThreadPoolExecutor worker.
@@ -1528,6 +1715,7 @@ class MusicScraper(QThread):
             "cover": cover_url or "",
             "file": filepath,
             "trackNumber": track_num,
+            "wantLyrics": self.fetch_lyrics,
         }
 
         # Preview panel shows whichever track most recently started; the
@@ -1620,6 +1808,8 @@ class MusicScraper(QThread):
                     try:
                         record = json.loads(line)
                     except ValueError:
+                        continue
+                    if not isinstance(record, dict):
                         continue
                     track_id = record.get("id")
                     filename = record.get("file")
@@ -1821,10 +2011,6 @@ class MusicScraper(QThread):
                 log.info("scrape done: %d ok, 0 failed", self._total_tracks)
                 self.PlaylistCompleted.emit("Download Complete!")
 
-    def returnSPOT_ID(self, link):
-        """Extract playlist ID from Spotify URL."""
-        return extract_playlist_id(link)
-
     def scrape_track(self, spotify_track_link, music_folder):
         """Download a single track from Spotify."""
         url_type, track_id = detect_spotify_url_type(spotify_track_link)
@@ -1871,6 +2057,7 @@ class MusicScraper(QThread):
             "cover": cover_url or "",
             "file": filepath,
             "trackNumber": 1,
+            "wantLyrics": self.fetch_lyrics,
         }
 
         self.song_meta.emit(dict(song_meta))
@@ -1886,7 +2073,11 @@ class MusicScraper(QThread):
         expected_dur = (track.duration_ms / 1000) if track.duration_ms else None
         try:
             final_path = self.download_track_audio(
-                search_query, filepath, expected_duration_s=expected_dur
+                search_query,
+                filepath,
+                expected_duration_s=expected_dur,
+                expected_title=track_title,
+                expected_artists=artists,
             )
         except Exception as error_status:
             error_msg = self._get_user_friendly_error(error_status, track_title)
@@ -2012,12 +2203,19 @@ def _write_metadata_mp3(filename: str, tags: dict, cover_bytes: bytes | None) ->
     # mutagen to downgrade text frames to a v2.3-allowed encoding (UTF-16
     # with BOM for non-ASCII, Latin-1 for ASCII) before writing.
     audio.save(v2_version=3)
-    if cover_bytes:
+    lyrics = tags.get("lyrics")
+    if cover_bytes or lyrics:
         id3 = ID3(filename)
-        mime = _detect_image_mime(cover_bytes)
-        # encoding=1 (UTF-16+BOM) is the only Unicode encoding v2.3 defines.
-        # type=3 is "Cover (front)" per the v2.3 APIC enum.
-        id3.add(APIC(encoding=1, mime=mime, type=3, desc="Cover", data=cover_bytes))
+        if cover_bytes:
+            mime = _detect_image_mime(cover_bytes)
+            # encoding=1 (UTF-16+BOM) is the only Unicode encoding v2.3 defines.
+            # type=3 is "Cover (front)" per the v2.3 APIC enum.
+            id3.add(APIC(encoding=1, mime=mime, type=3, desc="Cover", data=cover_bytes))
+        if lyrics:
+            # USLT is unique per (lang, desc); clear first so a re-tag replaces our text.
+            # ref: ID3v2.3 section 4.9 https://id3.org/id3v2.3.0
+            id3.delall("USLT")
+            id3.add(USLT(encoding=1, lang="XXX", desc="", text=lyrics))
         id3.update_to_v23()
         id3.save(v2_version=3)
 
@@ -2050,6 +2248,8 @@ def _write_metadata_m4a(filename: str, tags: dict, cover_bytes: bytes | None) ->
         mime = _detect_image_mime(cover_bytes)
         fmt = MP4Cover.FORMAT_PNG if mime == "image/png" else MP4Cover.FORMAT_JPEG
         audio["covr"] = [MP4Cover(cover_bytes, imageformat=fmt)]
+    if tags.get("lyrics"):
+        audio["\xa9lyr"] = tags["lyrics"]
     audio.save()
 
 
@@ -2084,13 +2284,86 @@ def _write_metadata_flac(filename: str, tags: dict, cover_bytes: bytes | None) -
         pic.desc = "Cover"
         pic.data = cover_bytes
         audio.add_picture(pic)
+    if tags.get("lyrics"):
+        audio["lyrics"] = tags["lyrics"]
     audio.save()
+
+
+def _write_metadata_opus(filename: str, tags: dict, cover_bytes: bytes | None) -> None:
+    """Write Vorbis comments + embedded cover art to an Ogg Opus file.
+
+    Ogg has no picture block of its own: the cover is a base64 FLAC picture
+    block inside a METADATA_BLOCK_PICTURE comment.
+
+    ref: https://wiki.xiph.org/VorbisComment#METADATA_BLOCK_PICTURE
+    ref: opus comment header, RFC 7845 section 5.2
+    """
+    import base64
+
+    from mutagen.flac import Picture
+    from mutagen.oggopus import OggOpus
+
+    audio = OggOpus(filename)
+    audio["title"] = tags.get("title", "")
+    audio["artist"] = tags.get("artists", "")
+    audio["album"] = tags.get("album", "")
+    date = tags.get("releaseDate", "")
+    if date:
+        audio["date"] = date
+    track_num = tags.get("trackNumber") or 0
+    if track_num:
+        audio["tracknumber"] = str(track_num)
+    if cover_bytes:
+        pic = Picture()
+        pic.type = 3  # Front cover
+        pic.mime = _detect_image_mime(cover_bytes)
+        pic.desc = "Cover"
+        pic.data = cover_bytes
+        audio["metadata_block_picture"] = [base64.b64encode(pic.write()).decode("ascii")]
+    if tags.get("lyrics"):
+        audio["lyrics"] = tags["lyrics"]
+    audio.save()
+
+
+def _write_metadata_wav(filename: str, tags: dict, cover_bytes: bytes | None) -> None:
+    """Write ID3v2.3 tags + cover art into a WAV file's "id3 " chunk.
+
+    RIFF readers skip chunks they don't know, so the audio plays everywhere;
+    players that read tags from wav at all read this chunk. v2.3 and UTF-16
+    for the same reason as mp3.
+
+    ref: https://mutagen.readthedocs.io/en/latest/api/wave.html
+    """
+    from mutagen.id3 import TALB, TDRC, TIT2, TPE1, TRCK
+    from mutagen.wave import WAVE
+
+    audio = WAVE(filename)
+    if audio.tags is None:
+        audio.add_tags()
+    id3 = audio.tags
+    id3.setall("TIT2", [TIT2(encoding=1, text=tags.get("title", ""))])
+    id3.setall("TPE1", [TPE1(encoding=1, text=tags.get("artists", ""))])
+    id3.setall("TALB", [TALB(encoding=1, text=tags.get("album", ""))])
+    if tags.get("releaseDate"):
+        id3.setall("TDRC", [TDRC(encoding=1, text=tags["releaseDate"])])
+    track_num = tags.get("trackNumber") or 0
+    if track_num:
+        id3.setall("TRCK", [TRCK(encoding=1, text=str(track_num))])
+    if cover_bytes:
+        mime = _detect_image_mime(cover_bytes)
+        id3.setall("APIC", [APIC(encoding=1, mime=mime, type=3, desc="Cover", data=cover_bytes)])
+    if tags.get("lyrics"):
+        id3.setall("USLT", [USLT(encoding=1, lang="XXX", desc="", text=tags["lyrics"])])
+    id3.update_to_v23()
+    audio.save(v2_version=3)
 
 
 _METADATA_WRITERS = {
     ".mp3": _write_metadata_mp3,
     ".m4a": _write_metadata_m4a,
     ".flac": _write_metadata_flac,
+    ".opus": _write_metadata_opus,
+    ".wav": _write_metadata_wav,
 }
 
 
@@ -2105,10 +2378,8 @@ class WritingMetaTagsThread(QThread):
     def run(self):
         """Write tags + cover art synchronously, dispatching on file extension.
 
-        Each container uses a different tag system (ID3 for mp3, iTunes atoms
-        for m4a, Vorbis comments for flac). Opus/WAV are skipped with a log
-        line; those formats have limited or no standard cover-art story that
-        would repay the extra dependency surface for this project's scope.
+        Each container uses a different tag system: ID3 for mp3 and wav,
+        iTunes atoms for m4a, Vorbis comments for flac and opus.
         """
         try:
             log.info("writing tags: %s", self.filename)
@@ -2119,20 +2390,28 @@ class WritingMetaTagsThread(QThread):
                 return
 
             cover_bytes = _fetch_cover_bytes(self.tags.get("cover", ""))
-            writer(self.filename, self.tags, cover_bytes)
+            tags = dict(self.tags)
+            if tags.get("wantLyrics"):
+                # opt-in lookup; None (not found / offline) just leaves the file without lyrics
+                tags["lyrics"] = fetch_lyrics(
+                    tags.get("title", ""), tags.get("artists", ""), app_version=__version__
+                )
+                log.info("lyrics %s: %s", "found" if tags["lyrics"] else "not found", self.filename)
+            writer(self.filename, tags, cover_bytes)
             self.tags_success.emit("Tags added successfully")
         except Exception:
             log.error("tag write failed: %s", self.filename, exc_info=True)
 
 
 class DownloadThumbnail(QThread):
-    thumbnail_ready = pyqtSignal(bytes)  # Signal to safely update UI from main thread
+    """Fetch and decode one cover off the main thread; the url rides along so the
+    panel can drop art for a track it has already moved on from."""
 
-    def __init__(self, url, main_UI):
+    thumbnail_ready = pyqtSignal(str, object)  # url, QImage
+
+    def __init__(self, url):
         super().__init__()
         self.url = url
-        self.main_UI = main_UI
-        self.thumbnail_ready.connect(self._update_ui)
 
     def run(self):
         if not self.url:
@@ -2140,16 +2419,11 @@ class DownloadThumbnail(QThread):
         try:
             response = requests.get(self.url, stream=True, timeout=10)
             if response.status_code == 200:
-                self.thumbnail_ready.emit(response.content)
+                image = QImage()
+                if image.loadFromData(response.content):
+                    self.thumbnail_ready.emit(self.url, image)
         except Exception as exc:
             log.debug("thumbnail fetch failed: %s", exc)
-
-    def _update_ui(self, data):
-        """Update UI from main thread via signal."""
-        pic = QImage()
-        pic.loadFromData(data)
-        self.main_UI.CoverImg.setPixmap(QPixmap(pic))
-        self.main_UI.CoverImg.show()
 
 
 class SettingsDialog(QDialog):
@@ -2226,6 +2500,9 @@ class SettingsDialog(QDialog):
 
         self._loose_match_cb = QCheckBox()
         self._loose_match_cb.setChecked(self._config.get("loose_match", False))
+
+        self._lyrics_cb = QCheckBox()
+        self._lyrics_cb.setChecked(self._config.get("lyrics", False))
 
         self._ui_scale_labels = {value: f"{value}%" for value in SUPPORTED_UI_SCALES}
         self._ui_scale_cb = QComboBox()
@@ -2308,6 +2585,14 @@ class SettingsDialog(QDialog):
                 "songs whose YouTube title is in another script (Greek, Cyrillic, "
                 "Korean) but may let an occasional cover or remix slip through.",
             ),
+            (
+                "Embed lyrics:",
+                self._lyrics_cb,
+                "Off (default). On: looks up each song's lyrics on lrclib.net and "
+                "writes them into the file's tags. The artist and title are sent to "
+                "that service. Songs without a confident match stay without lyrics. "
+                "Needs 'Add Meta Tags' to be on.",
+            ),
         ]
         _fm = QFontMetrics(self.font())
         LABEL_W = max(_fm.horizontalAdvance(lbl) for lbl, _, _ in _settings) + 8
@@ -2360,7 +2645,7 @@ class SettingsDialog(QDialog):
         open_logs.setToolTip(log_file_path())
         open_logs.clicked.connect(self._open_logs)
 
-        from PyQt6.QtWidgets import QScrollArea, QWidget
+        from PyQt6.QtWidgets import QScrollArea, QStyle, QWidget
 
         rows_host = QWidget()
         rows = QVBoxLayout(rows_host)
@@ -2381,20 +2666,28 @@ class SettingsDialog(QDialog):
         layout.addWidget(self._scroll, 1)
         layout.addWidget(btns)
 
-        # activate() first: hint labels word-wrap, so their heights are
-        # height-for-width and only correct after layout activation. Then
-        # open at the content's natural size, clamped to the screen so small
-        # laptops and dpi scaling scroll instead of clipping.
+        # open at the height the settings need, clamped to the screen so small laptops
+        # and dpi scaling scroll instead of clipping. the hints word-wrap, so the rows
+        # are measured at the width they will get, plus what the layout puts around them
         rows.activate()
-        layout.activate()
-        content_w = max(rows_host.sizeHint().width() + 40, 620)
-        content_h = (
-            rows.totalHeightForWidth(rows_host.sizeHint().width()) + btns.sizeHint().height() + 48
-        )
         screen = self.screen() or QApplication.primaryScreen()
-        if screen is not None:
-            avail = screen.availableGeometry()
+        avail = screen.availableGeometry() if screen is not None else None
+        content_w = max(rows_host.sizeHint().width() + 40, 620)
+        if avail is not None:
             content_w = min(content_w, int(avail.width() * 0.9))
+        layout.activate()
+        edge = layout.contentsMargins()
+        # a scroll area that shows its bar narrows the rows, which wraps the hints onto
+        # more lines and keeps the bar needed: fit the rows at that narrower width, so
+        # there is never a reason to show it. a bar that floats over the content takes none
+        bar = self._scroll.verticalScrollBar()
+        style = self._scroll.style()
+        floats = style.styleHint(QStyle.StyleHint.SH_ScrollBar_Transient, None, bar)
+        bar_w = 0 if floats else style.pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent, None, bar)
+        rows_w = content_w - edge.left() - edge.right() - bar_w
+        around = layout.totalSizeHint().height() - self._scroll.sizeHint().height()
+        content_h = rows.totalHeightForWidth(rows_w) + around + 2
+        if avail is not None:
             content_h = min(content_h, int(avail.height() * 0.9))
         self.resize(content_w, content_h)
 
@@ -2478,6 +2771,7 @@ class SettingsDialog(QDialog):
         label_to_value = {v: k for k, v in self._sample_rate_labels.items()}
         self._config["sample_rate"] = label_to_value.get(self._sample_rate_cb.currentText(), "auto")
         self._config["loose_match"] = self._loose_match_cb.isChecked()
+        self._config["lyrics"] = self._lyrics_cb.isChecked()
         scale_label_to_value = {v: k for k, v in self._ui_scale_labels.items()}
         self._config["ui_scale"] = scale_label_to_value.get(self._ui_scale_cb.currentText(), "100")
         return self._config
@@ -2754,6 +3048,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         # by the .ui's fixed-width container (varies with font/locale/dpi)
         self.horizontalLayoutWidget_5.adjustSize()
 
+        self.preview_panel = PreviewPanel(self.frame, self.SongDownloadprogress, self.centralwidget)
+
         # Load persisted user config so format/quality/folder survive restarts
         self._config = load_config()
         self.download_path = self._config.get("download_path") or self._get_default_download_path()
@@ -2765,22 +3061,19 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._idle_placeholder = self.PlaylistLink.placeholderText()
         self._cancel_event = threading.Event()  # Event for cooperative thread cancellation
 
-        self.SONGINFORMATION.setGraphicsEffect(
-            QGraphicsDropShadowEffect(blurRadius=25, xOffset=2, yOffset=2)
-        )
         self.PlaylistLink.returnPressed.connect(self._on_link_entered)
         self.DownloadBtn.clicked.connect(self.on_returnButton)
 
-        self.showPreviewCheck.stateChanged.connect(self.show_preview)
+        self.showPreviewCheck.toggled.connect(self.show_preview)
+        # on unless the user turned it off: an unticked box means files with no tags or cover
+        self.AddMetaDataCheck.setChecked(bool(self._config.get("add_meta_tags", True)))
+        self.AddMetaDataCheck.toggled.connect(self._remember_meta_tags)
 
         self.Closed.clicked.connect(self.exitprogram)
         self.Select_Home.clicked.connect(self.Linkedin)
         self.SettingsBtn.clicked.connect(self.open_settings)
-
-        # No Album row: the unauthenticated embed endpoints never expose
-        # album name, and a missing row beats a permanently blank one.
-        self.label_8.hide()
-        self.AlbumText.hide()
+        QShortcut(QKeySequence("Ctrl+,"), self, activated=self.open_settings)  # cmd+, on macOS
+        self.setAcceptDrops(True)
 
         # check for a newer release in the background; fail-silent, shows a toast only if found
         self._update_thread = UpdateCheckThread(__version__)
@@ -3026,6 +3319,21 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         )
         self._update_queue_hint()
 
+    def dragEnterEvent(self, event):
+        mime = event.mimeData()
+        if mime.hasUrls() or mime.hasText():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        """A link dragged in from a browser or the Spotify app: a paste plus Enter."""
+        mime = event.mimeData()
+        links = [url.toString() for url in mime.urls()] or mime.text().split()
+        if not links:
+            return
+        event.acceptProposedAction()
+        self.PlaylistLink.setText(" ".join(links))
+        self._on_link_entered()
+
     def _update_queue_hint(self):
         if not self._is_downloading:
             hint = self._idle_placeholder
@@ -3107,6 +3415,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.scraper_thread.deleteLater()  # Clean up the thread properly
         if self._queue and not self._cancel_event.is_set():
             self._start_download(self._queue.popleft())
+        else:
+            # dock bounce or taskbar flash; qt does nothing when the window is already active
+            QApplication.alert(self)
         self._update_queue_hint()
 
     def update_progress(self, message):
@@ -3115,24 +3426,15 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     @pyqtSlot(dict)
     def update_song_META(self, song_meta):
         """Update UI with current track info (called BEFORE download starts)."""
-        if self.showPreviewCheck.isChecked():
-            cover_url = song_meta.get("cover", "")
-            if cover_url:
-                thumb_thread = DownloadThumbnail(cover_url, self)
-                self._active_threads.append(thumb_thread)
-                thumb_thread.finished.connect(lambda: self._cleanup_thread(thumb_thread))
-                thumb_thread.start()
-            artists_full = song_meta.get("artists", "")
-            artist_list = [a.strip() for a in artists_full.split(",") if a.strip()]
-            if len(artist_list) > 2:
-                artists_display = f"{artist_list[0]}, {artist_list[1]} +{len(artist_list) - 2}"
-            else:
-                artists_display = artists_full
-            self.ArtistNameText.setText(artists_display)
-            self.ArtistNameText.setToolTip(artists_full)
-            self.AlbumText.setText(song_meta.get("album", ""))
-            self.SongName.setText(song_meta.get("title", ""))
-            self.YearText.setText(song_meta.get("releaseDate", ""))
+        # the panel is kept current even while shut, so opening it mid-track shows that track
+        self.preview_panel.show_track(
+            song_meta.get("title", ""),
+            song_meta.get("artists", ""),
+            song_meta.get("releaseDate", ""),
+            song_meta.get("cover", ""),
+        )
+        if self.preview_panel.is_open():
+            self._fetch_cover(self.preview_panel.wanted_cover())
 
         self.MainSongName.setText(song_meta.get("title", "") + " - " + song_meta.get("artists", ""))
         # NOTE: Meta tags are written in add_song_META (after file exists), not here
@@ -3145,6 +3447,16 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self._active_threads.append(meta_thread)
             meta_thread.finished.connect(lambda: self._cleanup_thread(meta_thread))
             meta_thread.start()
+
+    def _fetch_cover(self, cover_url: str):
+        """Art is only fetched while the panel is open: a shut panel costs no requests."""
+        if not cover_url:
+            return
+        thumb_thread = DownloadThumbnail(cover_url)
+        thumb_thread.thumbnail_ready.connect(self.preview_panel.show_cover)
+        self._active_threads.append(thumb_thread)
+        thumb_thread.finished.connect(lambda: self._cleanup_thread(thumb_thread))
+        thumb_thread.start()
 
     def _cleanup_thread(self, thread):
         """Remove finished thread from active list."""
@@ -3181,12 +3493,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     @pyqtSlot(int)
     def update_song_progress(self, progress):
-        self.SongDownloadprogressBar.setValue(progress)
+        self.preview_panel.set_progress(progress)
         self.SongDownloadprogress.setValue(progress)
 
     @pyqtSlot(int)
     def Reset_song_progress(self, progress):
-        self.SongDownloadprogressBar.setValue(0)
+        self.preview_panel.set_progress(0)
         self.SongDownloadprogress.setValue(0)
 
     # DRAGGLESS INTERFACE
@@ -3209,25 +3521,14 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.m_drag = False
         self.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
 
-    def CloseSongInformation(self):
-        self.animation = QPropertyAnimation(self.SONGINFORMATION, b"size")
-        self.animation.setDuration(250)
-        self.animation.setEndValue(QSize(0, 440))
-        self.animation.setEasingCurve(QEasingCurve.Type.InOutQuad)
-        self.animation.start()
+    def _remember_meta_tags(self, on: bool):
+        self._config["add_meta_tags"] = on
+        save_config(self._config)
 
-    def OpenSongInformation(self):
-        self.animation = QPropertyAnimation(self.SONGINFORMATION, b"size")
-        self.animation.setDuration(1000)
-        self.animation.setEndValue(QSize(350, 440))
-        self.animation.setEasingCurve(QEasingCurve.Type.InOutQuad)
-        self.animation.start()
-
-    def show_preview(self, state):
-        if state == 2:  # 2 corresponds to checked state
-            self.preview_window = self.OpenSongInformation()
-        else:
-            self.CloseSongInformation()
+    def show_preview(self, checked: bool):
+        self.preview_panel.set_open(checked)
+        if checked:
+            self._fetch_cover(self.preview_panel.wanted_cover())
 
     def exitprogram(self):
         # QApplication.quit() unwinds the event loop cleanly so app.exec()
@@ -3264,6 +3565,14 @@ if __name__ == "__main__":
             file=sys.stderr,
         )
         sys.exit(2)
+
+    if GUI_IMPORT_ERROR is not None:
+        print(
+            f"sunnify: the desktop window can't start here ({GUI_IMPORT_ERROR})\n"
+            "the command line needs no display: run 'sunnify --help'",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     # Logging must never stop the app from launching (e.g. a locked-down or
     # read-only log dir). Failure here just means no log file this session.

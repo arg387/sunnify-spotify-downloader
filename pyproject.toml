@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sunnify-spotify-downloader"
-version = "2.7.0"
+version = "2.9.0"
 description = "Spotify playlist downloader with PyQt6 GUI, headless CLI, Flask backend, and Next.js web client"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "Custom - Educational Use Only" }
 authors = [{ name = "Sunny Jayendra Patel", email = "sunnypatel124555@gmail.com" }]
 keywords = ["spotify", "downloader", "playlist", "music", "pyqt6", "cli"]
@@ -16,7 +16,7 @@ dependencies = [
     "mutagen>=1.46.0",
     "PyQt6>=6.11",
     "requests>=2.32.2",
-    "yt-dlp>=2024.8.6",
+    "yt-dlp>=2026.11.23",
     "yt-dlp-ejs>=0.8.0",
 ]
 
@@ -26,7 +26,7 @@ dependencies = [
 sunnify = "sunnify_cli:main"
 
 [tool.setuptools]
-py-modules = ["Spotify_Downloader", "spotifydown_api", "sunnify_cli", "Template"]
+py-modules = ["Spotify_Downloader", "spotifydown_api", "sunnify_cli", "Template", "lyrics", "sunnify_ui"]
 
 [project.urls]
 homepage = "https://github.com/sunnypatell/sunnify-spotify-downloader"
@@ -35,11 +35,11 @@ issues = "https://github.com/sunnypatell/sunnify-spotify-downloader/issues"
 
 # ruff - modern python linter + formatter (replaces black, isort, flake8)
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 100
 indent-width = 4
 exclude = [
-    "Template.py",  # generated-then-hand-edited qt ui module; never regenerate
+    "Template.py",  # hand-kept qt form that still carries pyuic's layout and line lengths
     ".venv",
     "venv",
     "__pycache__",
@@ -67,7 +67,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["spotifydown_api"]
+known-first-party = ["spotifydown_api", "lyrics", "sunnify_ui"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -84,7 +84,7 @@ addopts = "-v --tb=short"
 
 # mypy configuration (optional static type checking)
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 warn_return_any = true
 warn_unused_ignores = true
 ignore_missing_imports = true

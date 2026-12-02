@@ -13,6 +13,24 @@ import os
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
+# Every per-user location (settings, logs, the default music folder) resolves
+# under a throwaway home for the whole session, set before the app is imported.
+# A test that forgets to stub one must never touch the developer's real files.
+import atexit  # noqa: E402
+import shutil  # noqa: E402
+import tempfile  # noqa: E402
+
+_TEST_HOME = tempfile.mkdtemp(prefix="sunnify-tests-home-")
+atexit.register(shutil.rmtree, _TEST_HOME, ignore_errors=True)
+os.environ.update(
+    HOME=_TEST_HOME,
+    USERPROFILE=_TEST_HOME,
+    APPDATA=os.path.join(_TEST_HOME, "AppData", "Roaming"),
+    LOCALAPPDATA=os.path.join(_TEST_HOME, "AppData", "Local"),
+    XDG_CONFIG_HOME=os.path.join(_TEST_HOME, ".config"),
+    XDG_STATE_HOME=os.path.join(_TEST_HOME, ".local", "state"),
+)
+
 import pytest  # noqa: F401, E402
 
 
@@ -32,6 +50,35 @@ def qapp():
     yield instance
     # Don't quit() on teardown - Python is about to exit anyway and quitting
     # mid-test cleanup can race with widget destruction.
+
+
+@pytest.fixture
+def hostile_palette(qapp):
+    """Switch to an OS theme that is unmissable wherever text or a control takes its colour
+    from it. Call the fixture to switch; the real palette is put back afterwards."""
+    from PyQt6.QtGui import QColor, QPalette
+
+    original = qapp.palette()
+    loud = QPalette(original)
+    for role in (
+        QPalette.ColorRole.WindowText,
+        QPalette.ColorRole.Text,
+        QPalette.ColorRole.ButtonText,
+        QPalette.ColorRole.Base,
+        QPalette.ColorRole.Button,
+        QPalette.ColorRole.Highlight,
+        QPalette.ColorRole.HighlightedText,
+        QPalette.ColorRole.PlaceholderText,
+    ):
+        loud.setColor(role, QColor("#ff00ff"))
+
+    def switch() -> None:
+        qapp.setPalette(loud)
+        qapp.processEvents()
+
+    yield switch
+    qapp.setPalette(original)
+    qapp.processEvents()
 
 
 # Sample Spotify embed page HTML with __NEXT_DATA__

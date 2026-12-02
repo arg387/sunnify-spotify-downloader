@@ -102,7 +102,7 @@ jobs:
     steps:
       - name: Harden runner (egress audit)
         # Audit, not block, on purpose - see SECURITY.md.
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -291,6 +291,16 @@ jobs:
             "$CLI" config >/dev/null
             echo "console CLI smoke passed"
           fi
+
+      - name: CLI smoke without display libraries (Linux)
+        # The build host has libGL and libEGL installed for PyInstaller, so the
+        # smoke above can't see a CLI that needs them. A stock container has
+        # neither, which is what a server or a Docker user actually runs on.
+        if: inputs.platform == 'linux'
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/dist:/dist:ro" ubuntu:24.04 sh -c '/dist/Sunnify --version && /dist/Sunnify config >/dev/null'
+          echo "headless CLI smoke passed"
 
       - name: Package + sanity-check (Windows)
         if: inputs.platform == 'windows'

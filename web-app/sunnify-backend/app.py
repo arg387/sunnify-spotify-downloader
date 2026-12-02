@@ -15,6 +15,7 @@ from pathlib import Path
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
+from werkzeug.exceptions import RequestEntityTooLarge
 
 # Add parent directory to path for spotifydown_api import
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -30,6 +31,16 @@ from spotifydown_api import (  # noqa: E402
 
 app = Flask(__name__)
 CORS(app)
+# a scrape request is one url; refuse anything bigger before it is read into memory
+# ref: https://flask.palletsprojects.com/en/stable/config/#MAX_CONTENT_LENGTH
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
+
+
+@app.after_request
+def _no_sniffing(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    return response
+
 
 # Reusable client (saves memory on repeated requests)
 _playlist_client: PlaylistClient | None = None
@@ -136,6 +147,8 @@ def scrape_playlist():
             }
         )
 
+    except RequestEntityTooLarge:
+        return jsonify({"event": "error", "data": {"message": "Request body too large"}}), 413
     except ValueError:
         # bad/unsupported spotify url is client input error, not a server fault
         return jsonify({"event": "error", "data": {"message": "Invalid Spotify URL"}}), 400
@@ -160,7 +173,7 @@ def index():
     return jsonify(
         {
             "name": "Sunnify API",
-            "version": "2.7.0",
+            "version": "2.9.0",
             "mode": "metadata-only",
             "description": "Fetches Spotify metadata. For MP3 downloads, use the desktop app.",
             "endpoints": {
@@ -173,4 +186,5 @@ def index():
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    # the dev server stays on this machine unless HOST says otherwise; production runs gunicorn
+    app.run(host=os.environ.get("HOST", "127.0.0.1"), port=port, debug=False)

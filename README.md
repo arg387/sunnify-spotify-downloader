@@ -29,10 +29,10 @@ Free, open source, cross-platform. Point-and-click desktop app with a built-in h
 
 **Sunnify is a free, open-source Spotify playlist downloader for macOS, Windows, and Linux.** Paste any Spotify playlist, album, or track link and Sunnify saves it as local audio files (MP3, M4A, FLAC, Opus, or WAV) with the cover art, title, artist, album, year, and track number written straight into the file's tags. No Spotify account, no API keys, no separate FFmpeg install, and nothing that requires a terminal unless you want one.
 
-It is a desktop GUI built with Python and PyQt6, and every binary doubles as a headless [CLI](docs/CLI.md) for scripts, servers, and AI agents. Metadata is read from Spotify's public pages and audio is sourced and transcoded locally, so everything runs on your own machine.
+It is a desktop GUI built with Python and PyQt6, and every binary doubles as a headless [CLI](docs/CLI.md) for scripts, servers, and AI agents. Metadata is read from Spotify's public pages and audio is sourced and transcoded locally, so everything runs on your own machine. The one optional exception is lyrics (off by default), which are looked up on [LRCLIB](https://lrclib.net).
 
 <div align="center">
-<img src="./readmeAssets/demonstration%201.jpg" alt="Sunnify desktop app downloading a Spotify playlist to local MP3s" width="760" />
+<img src="./readmeAssets/app-window.webp" alt="Sunnify downloading an album: the main window with its counter and progress line, and the preview panel showing the track's cover art, title, artist and year" width="760" />
 </div>
 
 ---
@@ -66,7 +66,7 @@ If `brew upgrade` ever stops finding new versions, remove and re-add it: `brew u
 
 ### Command line (headless)
 
-Every Sunnify binary doubles as a headless CLI: same engine, same settings, no window.
+Every Sunnify binary doubles as a headless CLI: same engine, same settings, no window. On a Linux server or in a container it runs as downloaded, with no display libraries to install.
 
 ```bash
 sunnify download "https://open.spotify.com/playlist/..."   # or album/track
@@ -107,20 +107,21 @@ Or use Gatekeeper's flow: double-click once, then **System Settings → Privacy 
 
 - **Playlists, albums, and single tracks.** Paste a normal link, an `intl-xx` locale link, or a `spotify:` URI copied from the desktop app. Each playlist or album downloads into its own folder.
 - **Five audio formats.** MP3, M4A, Opus (lossy at 128 / 192 / 256 / 320 kbps) and FLAC / WAV (lossless conversion of the source, see [Audio quality](#audio-quality)). Your choice is remembered between sessions.
-- **Real metadata, written correctly.** Title, artist(s), album, year, and track number are embedded for every format, with the front cover art baked in. MP3 tags are written for maximum player compatibility, so artwork and tags show up everywhere, including older car head-units, stock Android, and Windows Media Player.
-- **Per-track cover art.** Each song gets its own artwork, not one shared playlist cover.
+- **Optional lyrics.** Turn on **Embed lyrics** in Settings (or pass `--lyrics` on the CLI) and each song's lyrics are looked up on [LRCLIB](https://lrclib.net) and written into the file's tags, in every format. Off by default, because the artist and title are sent to that service. A song only gets lyrics when its title and artist match closely, so a different song's text never lands in your file. Lyrics are copyrighted text: Sunnify does not host or redistribute them, and what you embed is for your own use, under the same terms as the rest of the [disclaimer](DISCLAIMER.md).
+- **Real metadata, written correctly.** Title, artist(s), album, year, and track number are embedded for every format, Opus and WAV included, with the front cover art baked in. MP3 tags are written for maximum player compatibility, so artwork and tags show up everywhere, including older car head-units, stock Android, and Windows Media Player.
+- **Per-track cover art.** Each song gets its own artwork at the largest size Spotify offers (640 px), not one shared playlist cover.
 - **Parallel downloads.** Multiple songs download at once, so a playlist finishes much faster, with a cooperative Stop that takes effect immediately.
 - **Resume large playlists.** A per-folder manifest records what already landed, so a playlist throttled by rate limits finishes across multiple sessions instead of starting over.
 - **Filenames your way.** `Song - Artist`, `Artist - Song`, or just `Song` (the artist stays in the tags), with optional `01.` track-number prefixes so folders sort in playlist order. A live preview in Settings shows the result as you toggle.
 - **Unicode-safe filenames.** Accented, CJK, and Cyrillic titles are preserved; only characters your filesystem actually rejects are stripped.
-- **Accurate audio matching.** Sunnify matches on title, artist, and duration rather than grabbing the first search hit, so you get the real recording, not a remix or a sped-up edit.
+- **Accurate audio matching.** Sunnify matches on title, artist, and duration rather than grabbing the first search hit, and turns away other cuts of the same song (covers, live takes, instrumentals, sped-up and 8D edits), so you get the recording you asked for. When the best match is blocked in your country or has been removed, it moves on to the next upload that passes the same checks.
 - **Bundled FFmpeg, no account.** Everything needed ships inside the app, and nothing asks you to log in.
 - **A way through YouTube's bot check.** If YouTube refuses your network, Sunnify says so plainly, and you can opt in to using cookies from your own YouTube session. Sunnify only reads the file, never changes it. See [YouTube cookies](docs/CLI.md#youtube-cookies).
 - **Headless CLI built in.** `sunnify download <url>` scripts every feature of the app: machine-readable output, meaningful exit codes, resume, and a `doctor` self-check. Made for terminals, cron jobs, and AI agents. See [docs/CLI.md](docs/CLI.md).
 - **Sized for your screen and your eyes.** A Window size setting from 75% to 200% scales the whole window, text and buttons included, on top of your system's display scaling. Sizes that would not fit the screen are greyed out.
 
 <div align="center">
-<img src="./readmeAssets/demonstration%202.jpg" alt="Sunnify settings showing audio format and quality options" width="680" />
+<img src="./readmeAssets/app-settings.png" alt="Sunnify settings: download folder, window size, audio format and quality, filename style, sample rate, matching and lyrics" width="440" />
 </div>
 
 ---
@@ -139,7 +140,7 @@ Your downloads land in a folder named after the playlist or album, tagged and re
 
 ## Build from source
 
-Requires **Python 3.10+**. FFmpeg must be available (bundled in the prebuilt apps; otherwise install via Homebrew, your package manager, or PATH).
+Requires **Python 3.11+**. FFmpeg must be available (bundled in the prebuilt apps; otherwise install via Homebrew, your package manager, or PATH).
 
 ```bash
 git clone https://github.com/sunnypatell/sunnify-spotify-downloader.git
@@ -177,7 +178,7 @@ Full details and the threat model are in [SECURITY.md](SECURITY.md#release-integ
 
 ## How it works
 
-Sunnify reads track metadata from Spotify's public embed pages (no authentication), finds the matching audio via a YouTube search through [yt-dlp](https://github.com/yt-dlp/yt-dlp), transcodes it to your chosen format with the bundled FFmpeg, and writes the tags and cover art with [Mutagen](https://mutagen.readthedocs.io/). It is a pure-Python core wrapped in a PyQt6 interface, packaged per-platform with PyInstaller.
+Sunnify reads track metadata from Spotify's public embed pages (no authentication), finds the matching audio via a YouTube search through [yt-dlp](https://github.com/yt-dlp/yt-dlp), transcodes it to your chosen format with the bundled FFmpeg, and writes the tags and cover art with [Mutagen](https://mutagen.readthedocs.io/). If you turn on lyrics, it also looks each song up on [LRCLIB](https://lrclib.net). It is a pure-Python core wrapped in a PyQt6 interface, packaged per-platform with PyInstaller.
 
 ---
 
@@ -191,11 +192,15 @@ Every format is encoded from YouTube's best audio stream for the track: about 12
 
 ### A different song was downloaded
 
-A YouTube result is only accepted when its title matches the Spotify track, the artist appears in it, and its length is within 30 seconds; otherwise the track is skipped rather than guessed. **Use closest result if no match** in Settings trades that for coverage by falling back to the closest length, which is where covers and remixes get in. A re-upload of the same recording with a voice tag over it can't be told apart by its metadata. If a song still comes down wrong with that setting off, open an issue with its Spotify link. See [#45](https://github.com/sunnypatell/sunnify-spotify-downloader/issues/45), [#52](https://github.com/sunnypatell/sunnify-spotify-downloader/issues/52), [#93](https://github.com/sunnypatell/sunnify-spotify-downloader/issues/93).
+A YouTube result is only accepted when its title matches the Spotify track, the artist appears in the title or is the channel that uploaded it, its length is within 30 seconds, and it does not name another cut of the song (a cover, live take, instrumental, remix, sped-up or 8D edit) unless the Spotify title does too; otherwise the track is skipped rather than guessed. Single tracks go through the same checks as playlists. **Use closest result if no match** in Settings trades that for coverage by falling back to the closest length, which is where covers and remixes get in. A re-upload of the same recording with a voice tag over it can't be told apart by its metadata. If a song still comes down wrong with that setting off, open an issue with its Spotify link. See [#45](https://github.com/sunnypatell/sunnify-spotify-downloader/issues/45), [#52](https://github.com/sunnypatell/sunnify-spotify-downloader/issues/52), [#93](https://github.com/sunnypatell/sunnify-spotify-downloader/issues/93).
 
 ### Some tracks failed
 
 The counter shows how many failed, and `sunnify.log` (Settings, **Open logs folder**) names each one with the reason. Paste the same link into the same folder to retry: tracks already on disk are skipped. See [#113](https://github.com/sunnypatell/sunnify-spotify-downloader/issues/113).
+
+### Every track fails
+
+YouTube keeps changing what it accepts, and an older copy of the engine underneath (yt-dlp) stops being able to answer. Update Sunnify: every release ships the current engine, and the release pipeline refuses to build on a stale one. `sunnify doctor` resolves a real YouTube stream the way a download does, so it tells you whether downloads work on this machine and whether a newer engine is out. From source, `pip install -U -r req.txt` does the same. See [#131](https://github.com/sunnypatell/sunnify-spotify-downloader/issues/131).
 
 ### YouTube is refusing this network
 

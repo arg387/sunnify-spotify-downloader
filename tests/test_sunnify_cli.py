@@ -7,15 +7,18 @@ download path is the GUI's own MusicScraper, covered by its own tests.
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import os
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import pytest
 
 import Spotify_Downloader as sd
 import sunnify_cli as cli
@@ -212,6 +215,76 @@ class TestStatusLock:
         assert payload["active_pid"] == os.getppid()
 
 
+class TestDoctorEngineChecks:
+    """doctor used to pass while every download failed: nothing in it touched
+    youtube, and it had no opinion on a three-month-old engine."""
+
+    @staticmethod
+    def _youtube(info=None, error=None, raises=None):
+        """A stand-in for MusicScraper._youtube that answers like yt-dlp would."""
+
+        @contextlib.contextmanager
+        def fake(_self, opts):
+            ydl = MagicMock()
+            if raises:
+                ydl.extract_info.side_effect = raises
+            else:
+                ydl.extract_info.return_value = info
+            if error:
+                opts["logger"].error(error)
+            yield ydl
+
+        return patch.object(sd.MusicScraper, "_youtube", fake)
+
+    def test_a_resolved_stream_passes(self):
+        with self._youtube(info={"url": "https://rr.example/audio"}):
+            check = cli._youtube_check(None, None)
+        assert check == {
+            "check": "youtube",
+            "ok": True,
+            "detail": "audio stream resolved without cookies",
+        }
+
+    def test_the_issue_131_failure_is_reported_with_the_way_out(self):
+        reason = "ERROR: [youtube] dQw4w9WgXcQ: The page needs to be reloaded."
+        with self._youtube(info=None, error=reason):
+            check = cli._youtube_check("/some/cookies.txt", "2026.11.23")
+        assert check["ok"] is False
+        assert "The page needs to be reloaded" in check["detail"]
+        assert "yt-dlp 2026.11.23 is out and may fix this" in check["detail"]
+
+    def test_a_bot_gate_is_explained_rather_than_blamed_on_the_engine(self):
+        with self._youtube(raises=RuntimeError("Sign in to confirm you're not a bot")):
+            check = cli._youtube_check(None, "2026.11.23")
+        assert check["ok"] is False
+        assert "prove it isn't a bot" in check["detail"]
+        assert "may fix this" not in check["detail"]
+
+    @pytest.mark.parametrize(
+        ("pypi", "expected"),
+        [("2026.11.23", "2026.11.23"), ("2026.8.19", None), ("2026.08.19", None), ("", None)],
+    )
+    def test_newer_engine_compares_date_versions_as_numbers(self, pypi, expected):
+        response = MagicMock(status_code=200)
+        response.json.return_value = {"info": {"version": pypi}}
+        with patch.object(sd.requests, "get", return_value=response):
+            assert cli._newer_engine("2026.08.19") == expected
+
+    def test_newer_engine_is_silent_when_pypi_is_unreachable(self):
+        with patch.object(sd.requests, "get", side_effect=OSError("offline")):
+            assert cli._newer_engine("2026.08.19") is None
+
+
+class TestStatusManifest:
+    def test_status_survives_lines_that_are_not_records(self, tmp_path, capsys):
+        (tmp_path / "a.mp3").write_bytes(b"x")
+        (tmp_path / sd.MANIFEST_FILENAME).write_text(
+            '42\n[]\n"text"\nnot json\n{"id": "id_a", "file": "a.mp3"}\n', encoding="utf-8"
+        )
+        assert cli.cmd_status(SimpleNamespace(folder=str(tmp_path), json=True)) == cli.EXIT_OK
+        assert json.loads(capsys.readouterr().out)["manifest_entries"] == 1
+
+
 class TestConfigCommand:
     def _run(self, tmp_path, *set_pairs, as_json=False):
         cfg_file = tmp_path / "config.json"
@@ -322,3 +395,65 @@ class TestBinaryDispatch:
         result = self._run("help", "download")
         assert result.returncode == 0
         assert "usage: sunnify download" in result.stdout
+
+
+class TestNoDisplayLibraries:
+    """On a server or in a container qt's gui modules can't load (no libGL, no
+    libEGL). The cli used to import them at startup, so even --version died
+    there. Each test runs the real entry point in a process where they fail."""
+
+    # what a missing shared library looks like to python: the import raises
+    BLOCK_GUI = (
+        "import sys, runpy\n"
+        "sys.modules['PyQt6.QtGui'] = None\n"
+        "sys.modules['PyQt6.QtWidgets'] = None\n"
+        "sys.argv = ['Spotify_Downloader.py'] + sys.argv[1:]\n"
+        "runpy.run_path('Spotify_Downloader.py', run_name='__main__')\n"
+    )
+
+    def _run(self, *argv, tmp_path):
+        env = {**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
+        return subprocess.run(
+            [sys.executable, "-c", self.BLOCK_GUI, *argv],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            cwd=REPO_ROOT,
+            env=env,
+        )
+
+    def test_version_answers(self, tmp_path):
+        result = self._run("--version", tmp_path=tmp_path)
+        assert (result.returncode, result.stdout.strip()) == (0, f"sunnify {sd.__version__}")
+
+    def test_config_and_status_run(self, tmp_path):
+        config = self._run("config", "--json", tmp_path=tmp_path)
+        assert config.returncode == 0, config.stderr
+        assert json.loads(config.stdout)["format"] == "mp3"
+        status = self._run("status", str(tmp_path), "--json", tmp_path=tmp_path)
+        assert status.returncode == 0, status.stderr
+        assert json.loads(status.stdout)["manifest_entries"] == 0
+
+    def test_the_engine_builds(self, tmp_path):
+        code = self.BLOCK_GUI.replace(
+            "runpy.run_path('Spotify_Downloader.py', run_name='__main__')",
+            "import Spotify_Downloader as sd\n"
+            "assert sd.GUI_IMPORT_ERROR is not None\n"
+            "print(type(sd.MusicScraper()).__name__)",
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            cwd=REPO_ROOT,
+            env={**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)},
+        )
+        assert (result.returncode, result.stdout.strip()) == (0, "MusicScraper"), result.stderr
+
+    def test_asking_for_the_window_says_why_it_cannot_open(self, tmp_path):
+        result = self._run(tmp_path=tmp_path)
+        assert result.returncode == 1
+        assert "desktop window can't start here" in result.stderr
+        assert "sunnify --help" in result.stderr
+        assert "Traceback" not in result.stderr

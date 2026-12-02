@@ -248,14 +248,14 @@ def cmd_download(args) -> int:
     cookies = _resolve_settings(args, cfg).get("cookies_file")
     problem = app.cookies_problem(os.path.expanduser(cookies)) if cookies else None
     if problem:
-        code, message = problem
+        problem_code, message = problem
         emitter.error(
             message,
-            code=code,
+            code=problem_code,
             hint=(
                 "install deno (https://docs.deno.com/runtime/getting_started/installation/) "
                 "or node 22+ (https://nodejs.org/)"
-                if code == "deno_missing"
+                if problem_code == "deno_missing"
                 else f"export youtube cookies as a netscape cookies.txt ({_COOKIES_DOC}), "
                 "or pass --cookies '' to run without them"
             ),
@@ -297,6 +297,7 @@ def cmd_download(args) -> int:
         title_only=scraper.title_only,
         track_numbers=scraper.include_track_number,
         loose_match=scraper.loose_match,
+        lyrics=scraper.fetch_lyrics,
         cookies=bool(scraper.cookies_file),
     )
     t0 = time.monotonic()
@@ -412,7 +413,9 @@ def cmd_status(args) -> int:
         with contextlib.suppress(OSError), open(manifest, encoding="utf-8") as fh:
             for line in fh:
                 with contextlib.suppress(ValueError):
-                    entries.append(json.loads(line))
+                    record = json.loads(line)
+                    if isinstance(record, dict):
+                        entries.append(record)
     # manifest records store basenames relative to their folder; single-track
     # downloads never write a manifest, so count real audio files too
     on_disk = [e for e in entries if os.path.exists(os.path.join(folder, e.get("file", "")))]
@@ -479,6 +482,57 @@ def cmd_config(args) -> int:
     return EXIT_OK
 
 
+_PYPI_YTDLP = "https://pypi.org/pypi/yt-dlp/json"
+_DOCTOR_VIDEO = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"  # never gonna give you up
+
+
+def _newer_engine(installed: str) -> str | None:
+    """A yt-dlp release newer than the installed one; None when there is none or pypi can't say."""
+    try:
+        r = app.requests.get(_PYPI_YTDLP, timeout=5)
+        latest = r.json()["info"]["version"] if r.status_code == 200 else ""
+    except Exception:
+        return None
+    return latest if app._is_newer_version(latest, installed) else None
+
+
+def _youtube_check(cookies_file: str | None, newer_engine: str | None) -> dict:
+    """Resolve one known video's audio the way a download does, cookies included.
+
+    Every other check can pass while downloads fail, because youtube changes what
+    it accepts and an older yt-dlp stops being able to answer.
+    """
+    bridge = app._YtdlpLog()
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "format": "bestaudio/best",
+        "logger": bridge,
+        "socket_timeout": 15,
+    }
+    info, detail = None, ""
+    try:
+        scraper = app.MusicScraper(cookies_file=cookies_file)
+        with scraper._youtube(opts) as ydl:
+            info = ydl.extract_info(_DOCTOR_VIDEO, download=False)
+    except Exception as exc:
+        detail = str(exc)
+    if info and (info.get("url") or info.get("requested_formats")):
+        how = "with your cookies" if cookies_file else "without cookies"
+        return {"check": "youtube", "ok": True, "detail": f"audio stream resolved {how}"}
+    detail = (detail or bridge.last_error or "no audio stream came back").strip()[:300]
+    if any(marker in detail.lower() for marker in app.MusicScraper._BLOCK_MARKERS):
+        detail = (
+            "youtube is asking this network to prove it isn't a bot; try another network, "
+            f"wait a few hours, or use cookies ({_COOKIES_DOC})"
+        )
+    elif newer_engine:
+        fix = "update Sunnify" if getattr(sys, "frozen", False) else "pip install -U yt-dlp"
+        detail += f" | yt-dlp {newer_engine} is out and may fix this: {fix}"
+    return {"check": "youtube", "ok": False, "detail": detail}
+
+
 def cmd_doctor(args) -> int:
     """Environment self-check: the command to run when downloads misbehave."""
     checks: list[dict] = []
@@ -509,12 +563,15 @@ def cmd_doctor(args) -> int:
     except Exception as exc:
         checks.append({"check": "spotify_metadata", "ok": False, "detail": str(exc)})
 
+    newer_engine = None
     try:
         import yt_dlp
 
-        checks.append(
-            {"check": "yt_dlp", "ok": True, "detail": f"version {yt_dlp.version.__version__}"}
-        )
+        installed = yt_dlp.version.__version__
+        newer_engine = _newer_engine(installed)
+        # ok stays True: an older engine that still downloads is not a problem yet
+        detail = f"version {installed}" + (f" ({newer_engine} is out)" if newer_engine else "")
+        checks.append({"check": "yt_dlp", "ok": True, "detail": detail})
     except Exception as exc:
         checks.append({"check": "yt_dlp", "ok": False, "detail": str(exc)})
 
@@ -537,6 +594,8 @@ def cmd_doctor(args) -> int:
                 "detail": f"off (only needed on networks youtube gates: {_COOKIES_DOC})",
             }
         )
+
+    checks.append(_youtube_check(cookies, newer_engine))
 
     # ok stays True either way: being behind is a nudge, not an unhealthy env
     try:

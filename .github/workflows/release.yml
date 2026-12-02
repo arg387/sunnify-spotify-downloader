@@ -54,7 +54,8 @@ jobs:
     name: Validate tag
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: read # check out the lock and the gate script at the tag
     steps:
       - name: Validate tag input
         env:
@@ -71,6 +72,21 @@ jobs:
             echo "Invalid tag format: '$TAG' (expected vX.Y.Z[-prerelease] or vX.Y.Z[+build])"
             exit 1
           fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.tag }}
+          persist-credentials: false
+          sparse-checkout: |
+            requirements-build.txt
+            scripts/check_engine_freshness.py
+          sparse-checkout-cone-mode: false
+
+      - name: Refuse a stale yt-dlp
+        # A binary can't update its own engine and YouTube breaks old ones, so
+        # a release on a stale pin ships broken downloads (v2.7.0 did, #131).
+        # Fails before any build minutes are spent; the message has the fix.
+        run: python3 scripts/check_engine_freshness.py
 
   build:
     name: Build
@@ -122,7 +138,7 @@ jobs:
       attestations: write   # write SBOM + source attestations
     steps:
       - name: Harden runner (egress audit)
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -196,27 +212,28 @@ jobs:
         # shallow, but it is bound by digest to the binaries via the
         # attest-sbom step below, so a tampered or unrelated SBOM cannot pass
         # `gh attestation verify`.
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           path: "./artifacts"
           format: cyclonedx-json
           output-file: sunnify-sbom.cdx.json
           upload-release-assets: false
 
-      - name: Scan SBOM for known CVEs (osv-scanner)
-        # Pre-flight check: refuses to ship a release with a HIGH-severity
-        # CVE in any of the dependencies syft just enumerated. Google-
-        # maintained, queries the OSV.dev database. Fails closed so a new
-        # CVE in a transitive dep blocks the upload until the maintainer
-        # either bumps the dep or explicitly waives via a code change here.
+      - name: Scan the dependency lock and the SBOM for known CVEs (osv-scanner)
+        # Refuses to ship a release with a known vulnerability in anything
+        # the binaries are built from. The lock is what carries that: syft
+        # can't see inside a PyInstaller bundle, so the SBOM lists only the
+        # binaries and on its own this scan passed whatever was pinned.
+        # Fails closed until the pin is bumped or waived by a change here.
         # The action subpath is required because the repo root action.yml
         # is metadata-only; the runnable Docker action lives in the subdir.
         # ref: https://google.github.io/osv-scanner/
-        uses: google/osv-scanner-action/osv-scanner-action@b1d267aea5211fa648d9d442fa64b90dbdcbdd36 # v2.7.0
+        uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
         with:
           scan-args: |-
             scan
             source
+            --lockfile=requirements.txt:./requirements-build.txt
             --sbom=./sunnify-sbom.cdx.json
 
       - name: Attest SBOM
@@ -321,7 +338,7 @@ jobs:
           done
 
       - name: Upload assets to release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ github.event.inputs.tag }}
           # If dry_run, keep the release as a draft so it isn't user-visible.
@@ -443,7 +460,7 @@ jobs:
       contents: write
     steps:
       - name: Harden runner (egress audit)
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
